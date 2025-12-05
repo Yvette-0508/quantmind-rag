@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(pytest:*)",
+      "Bash(pip install:*)",
+      "Bash(python -m pytest tests/test_parser.py -v)",
+      "Bash(ls:*)",
+      "Bash(source:*)",
+      "Bash(.venv/bin/python -m pip install:*)",
+      "Bash(.venv/bin/python -m pytest tests/test_parser.py -v)",
+      "Bash(grep:*)",
+      "Bash(python3:*)",
+      "Bash(python:*)"
+    ],
+    "deny": []
+  }
+}
