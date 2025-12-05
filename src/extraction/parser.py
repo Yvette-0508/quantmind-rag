@@ -1,667 +1,412 @@
 """
-Multi-Modal Parser for QuantMind RAG System
+Multi-Modal Parser for QuantMind RAG System using LlamaParse.
 
 Based on QuantMind's Knowledge Extraction Stage:
-P(D) = {T, F, M, S}
-- T: Textual passages
-- F: Visual and tabular elements
-- M: Mathematical/formula content
-- S: Semantic organization (structure)
+P(D) = {T, F, M, S} - Text, Visual/Tables, Math, Structure
 
-Supports: PDF, CSV, Web Pages, Images
+Supports: PDF, DOCX, PPTX, XLSX, CSV, HTML, Images, and more.
+Reference: https://developers.llamaindex.ai/python/cloud/llamaparse/
 """
 
 import re
+import os
 import hashlib
-from abc import ABC, abstractmethod
-from dataclasses import dataclass
-from typing import List, Dict, Optional, Any, Tuple
+import logging
+import json
+from typing import List, Optional, Any, Dict
 from datetime import datetime
 from pathlib import Path
-import logging
+
+from dotenv import load_dotenv
+
+# Load environment variables from .env file
+load_dotenv()
 
 from ..models.document import (
-    Document, Chunk, Table, Formula, Hyperlink,
-    DocumentType, SourceTier, Provenance, ContentFreshness
+    Document, Chunk, Table, Formula,
+    DocumentType, Provenance
 )
 
 logger = logging.getLogger(__name__)
 
-
 # =============================================================================
-# BASE PARSER
-# =============================================================================
-
-class BaseParser(ABC):
-    """Abstract base class for document parsers"""
-    
-    @abstractmethod
-    def parse(self, source: Any) -> Document:
-        """Parse source into Document"""
-        pass
-    
-    @abstractmethod
-    def can_parse(self, source: Any) -> bool:
-        """Check if this parser can handle the source"""
-        pass
-
-
-# =============================================================================
-# PDF PARSER
+# SUPABASE STORAGE
 # =============================================================================
 
-class PDFParser(BaseParser):
+class SupabaseStore:
     """
-    PDF Parser using PyMuPDF (fitz).
-    Extracts text, tables, and structure.
-    """
+    Stores extraction results to Supabase Database.
     
-    def __init__(self):
-        self.chunk_size = 500  # tokens approximately
-        self.chunk_overlap = 50
+    Table schema (run this SQL in Supabase Dashboard):
     
-    def can_parse(self, source: Any) -> bool:
-        if isinstance(source, str):
-            return source.lower().endswith('.pdf')
-        return False
+    CREATE TABLE extraction_results (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        document_id TEXT,
+        title TEXT,
+        source_url TEXT,
+        document_type TEXT,
+        status TEXT,
+        raw_content TEXT,
+        content_length INT,
+        chunks_count INT,
+        chunks JSONB,
+        tables_count INT,
+        formulas_count INT,
+        extracted_at TIMESTAMPTZ DEFAULT NOW(),
+        metadata JSONB
+    );
     
-    def parse(self, source: str, source_url: str = "") -> Document:
-        """Parse PDF file into Document"""
-        try:
-            import fitz  # PyMuPDF
-        except ImportError:
-            logger.warning("PyMuPDF not installed, using fallback text extraction")
-            return self._fallback_parse(source, source_url)
-        
-        doc = Document(
-            source_url=source_url or source,
-            document_type=self._detect_document_type(source),
-        )
-        
-        pdf = fitz.open(source)
-        doc.title = pdf.metadata.get('title', Path(source).stem)
-        
-        all_text = []
-        all_tables = []
-        
-        for page_num, page in enumerate(pdf, 1):
-            # Extract text
-            text = page.get_text("text")
-            all_text.append(text)
-            
-            # Extract tables (simplified - use camelot for production)
-            tables = self._extract_tables_from_page(page, page_num)
-            all_tables.extend(tables)
-        
-        pdf.close()
-        
-        # Store raw content
-        doc.raw_content = "\n\n".join(all_text)
-        
-        # Create chunks
-        doc.chunks = self._create_chunks(
-            all_text, all_tables, source_url
-        )
-        
-        # Set provenance
-        doc.provenance = Provenance(
-            source_url=source_url,
-            crawl_date=datetime.now(),
-            content_hash=hashlib.sha256(doc.raw_content.encode()).hexdigest()[:16]
-        )
-        
-        doc.processing_status = "completed"
-        return doc
-    
-    def _detect_document_type(self, source: str) -> DocumentType:
-        """Detect document type from filename"""
-        source_lower = source.lower()
-        if '10-k' in source_lower or '10k' in source_lower:
-            return DocumentType.SEC_10K
-        elif '10-q' in source_lower or '10q' in source_lower:
-            return DocumentType.SEC_10Q
-        elif '8-k' in source_lower or '8k' in source_lower:
-            return DocumentType.SEC_8K
-        elif 'earnings' in source_lower:
-            return DocumentType.EARNINGS_CALL
-        return DocumentType.PDF
-    
-    def _extract_tables_from_page(self, page, page_num: int) -> List[Table]:
-        """Extract tables from PDF page (simplified)"""
-        # In production, use camelot or tabula
-        tables = []
-        # Placeholder for table extraction
-        return tables
-    
-    def _create_chunks(
-        self, 
-        texts: List[str], 
-        tables: List[Table],
-        source_url: str
-    ) -> List[Chunk]:
-        """Create chunks from extracted content"""
-        chunks = []
-        
-        for page_num, text in enumerate(texts, 1):
-            # Split into paragraphs
-            paragraphs = text.split('\n\n')
-            
-            current_chunk_text = ""
-            current_section = self._detect_section(text)
-            
-            for para in paragraphs:
-                para = para.strip()
-                if not para:
-                    continue
-                
-                # Check if adding this paragraph exceeds chunk size
-                if len(current_chunk_text) + len(para) > self.chunk_size * 4:  # ~4 chars per token
-                    if current_chunk_text:
-                        chunk = Chunk(
-                            text=current_chunk_text.strip(),
-                            position={"page": page_num},
-                            section_hierarchy=[current_section] if current_section else [],
-                            provenance=Provenance(
-                                source_url=source_url,
-                                page_number=page_num,
-                                section=current_section
-                            )
-                        )
-                        chunk.token_count = len(current_chunk_text) // 4
-                        chunks.append(chunk)
-                    current_chunk_text = para
-                else:
-                    current_chunk_text += "\n\n" + para if current_chunk_text else para
-            
-            # Don't forget the last chunk
-            if current_chunk_text:
-                chunk = Chunk(
-                    text=current_chunk_text.strip(),
-                    position={"page": page_num},
-                    section_hierarchy=[current_section] if current_section else [],
-                    provenance=Provenance(
-                        source_url=source_url,
-                        page_number=page_num,
-                        section=current_section
-                    )
-                )
-                chunk.token_count = len(current_chunk_text) // 4
-                chunks.append(chunk)
-        
-        # Attach tables to relevant chunks
-        for table in tables:
-            if table.page_number and chunks:
-                # Find chunk on same page
-                for chunk in chunks:
-                    if chunk.position.get("page") == table.page_number:
-                        chunk.tables.append(table)
-                        break
-        
-        return chunks
-    
-    def _detect_section(self, text: str) -> Optional[str]:
-        """Detect document section from text patterns"""
-        section_patterns = [
-            (r"ITEM\s+1[A-Z]?\.\s*RISK\s+FACTORS", "Risk Factors"),
-            (r"ITEM\s+7[A-Z]?\.\s*MANAGEMENT.S\s+DISCUSSION", "MD&A"),
-            (r"ITEM\s+1\.\s*BUSINESS", "Business"),
-            (r"ITEM\s+8\.\s*FINANCIAL\s+STATEMENTS", "Financial Statements"),
-            (r"NOTES\s+TO\s+(CONSOLIDATED\s+)?FINANCIAL\s+STATEMENTS", "Notes to Financial Statements"),
-        ]
-        
-        text_upper = text.upper()
-        for pattern, section_name in section_patterns:
-            if re.search(pattern, text_upper):
-                return section_name
-        
-        return None
-    
-    def _fallback_parse(self, source: str, source_url: str) -> Document:
-        """Fallback parser when PyMuPDF not available"""
-        doc = Document(
-            source_url=source_url or source,
-            document_type=DocumentType.PDF,
-            processing_status="failed",
-        )
-        return doc
-
-
-# =============================================================================
-# WEB PAGE PARSER
-# =============================================================================
-
-class WebPageParser(BaseParser):
-    """
-    Web Page Parser using trafilatura/BeautifulSoup.
-    Extracts clean text, tables, and hyperlinks.
-    
-    Based on QuantMind's multi-modal parsing for web content.
+    -- Enable Row Level Security (optional)
+    ALTER TABLE extraction_results ENABLE ROW LEVEL SECURITY;
     """
     
-    def __init__(self):
-        self.chunk_size = 500
-    
-    def can_parse(self, source: Any) -> bool:
-        if isinstance(source, str):
-            return source.startswith(('http://', 'https://'))
-        return False
-    
-    def parse(self, html_content: str, source_url: str = "") -> Document:
-        """Parse HTML content into Document"""
-        
-        doc = Document(
-            source_url=source_url,
-            document_type=DocumentType.WEB_PAGE,
-        )
-        
-        # Extract clean text (using trafilatura if available)
-        main_text, metadata = self._extract_main_content(html_content)
-        
-        # Extract tables
-        tables = self._extract_tables(html_content)
-        
-        # Extract hyperlinks
-        hyperlinks = self._extract_hyperlinks(html_content, source_url)
-        
-        # Set metadata
-        doc.title = metadata.get('title', '')
-        doc.raw_content = main_text
-        
-        # Determine source tier
-        doc.source_tier = self._classify_source_tier(source_url)
-        
-        # Create chunks
-        doc.chunks = self._create_chunks(
-            main_text, tables, hyperlinks, source_url, doc.source_tier
-        )
-        
-        # Set provenance
-        doc.provenance = Provenance(
-            source_url=source_url,
-            source_domain=self._extract_domain(source_url),
-            source_tier=doc.source_tier,
-            crawl_date=datetime.now(),
-            content_date=metadata.get('date'),
-            freshness=self._calculate_freshness(metadata.get('date')),
-            content_hash=hashlib.sha256(main_text.encode()).hexdigest()[:16]
-        )
-        
-        doc.processing_status = "completed"
-        return doc
-    
-    def _extract_main_content(self, html: str) -> Tuple[str, Dict]:
-        """Extract main content, removing boilerplate"""
-        try:
-            import trafilatura
-            text = trafilatura.extract(html, include_comments=False, include_tables=False)
-            metadata = trafilatura.extract_metadata(html)
-            return text or "", {
-                'title': metadata.title if metadata else '',
-                'date': metadata.date if metadata else None,
-                'author': metadata.author if metadata else None,
-            }
-        except ImportError:
-            # Fallback to BeautifulSoup
-            return self._beautifulsoup_extract(html)
-    
-    def _beautifulsoup_extract(self, html: str) -> Tuple[str, Dict]:
-        """Fallback extraction using BeautifulSoup"""
-        try:
-            from bs4 import BeautifulSoup
-            soup = BeautifulSoup(html, 'html.parser')
-            
-            # Remove script, style, nav, footer
-            for tag in soup(['script', 'style', 'nav', 'footer', 'header', 'aside']):
-                tag.decompose()
-            
-            # Get title
-            title = soup.title.string if soup.title else ''
-            
-            # Get main text
-            main = soup.find('main') or soup.find('article') or soup.body
-            text = main.get_text(separator='\n', strip=True) if main else ''
-            
-            return text, {'title': title}
-        except ImportError:
-            return html, {}
-    
-    def _extract_tables(self, html: str) -> List[Table]:
-        """Extract tables from HTML"""
-        tables = []
-        try:
-            from bs4 import BeautifulSoup
-            soup = BeautifulSoup(html, 'html.parser')
-            
-            for i, table_tag in enumerate(soup.find_all('table')):
-                headers = []
-                rows = []
-                
-                # Get headers
-                header_row = table_tag.find('thead')
-                if header_row:
-                    headers = [th.get_text(strip=True) for th in header_row.find_all(['th', 'td'])]
-                
-                # Get rows
-                tbody = table_tag.find('tbody') or table_tag
-                for tr in tbody.find_all('tr'):
-                    cells = [td.get_text(strip=True) for td in tr.find_all(['td', 'th'])]
-                    if cells and cells != headers:
-                        rows.append(cells)
-                
-                if headers or rows:
-                    # Use first row as headers if no header found
-                    if not headers and rows:
-                        headers = rows.pop(0)
-                    
-                    caption = table_tag.find('caption')
-                    tables.append(Table(
-                        headers=headers,
-                        rows=rows,
-                        caption=caption.get_text(strip=True) if caption else f"Table {i+1}"
-                    ))
-        except ImportError:
-            pass
-        
-        return tables
-    
-    def _extract_hyperlinks(self, html: str, base_url: str) -> List[Hyperlink]:
-        """Extract and classify hyperlinks"""
-        hyperlinks = []
-        try:
-            from bs4 import BeautifulSoup
-            from urllib.parse import urljoin, urlparse
-            
-            soup = BeautifulSoup(html, 'html.parser')
-            base_domain = urlparse(base_url).netloc
-            
-            for a in soup.find_all('a', href=True):
-                href = a['href']
-                
-                # Make absolute URL
-                if not href.startswith(('http://', 'https://')):
-                    href = urljoin(base_url, href)
-                
-                # Get surrounding context
-                parent = a.parent
-                context = parent.get_text(strip=True)[:100] if parent else ""
-                
-                # Classify link type
-                link_type = self._classify_link(a, href, base_domain)
-                
-                hyperlinks.append(Hyperlink(
-                    url=href,
-                    anchor_text=a.get_text(strip=True),
-                    surrounding_context=context,
-                    link_type=link_type,
-                ))
-        except ImportError:
-            pass
-        
-        return hyperlinks
-    
-    def _classify_link(self, a_tag, href: str, base_domain: str) -> str:
-        """Classify link type"""
-        from urllib.parse import urlparse
-        
-        href_domain = urlparse(href).netloc
-        
-        # Check for navigation links
-        if a_tag.parent and a_tag.parent.name in ['nav', 'header', 'footer']:
-            return "navigation"
-        
-        # Check for advertisement
-        if 'sponsor' in href.lower() or 'ad' in a_tag.get('class', []):
-            return "advertisement"
-        
-        # Check if citation (links to research/sources)
-        citation_patterns = ['doi.org', 'arxiv.org', 'sec.gov', 'scholar.google']
-        if any(p in href.lower() for p in citation_patterns):
-            return "citation"
-        
-        # Check if same domain (internal)
-        if href_domain == base_domain:
-            return "internal"
-        
-        return "reference"
-    
-    def _classify_source_tier(self, url: str) -> SourceTier:
-        """Classify source authority tier"""
-        url_lower = url.lower()
-        
-        # Tier 1: Authoritative
-        tier1_patterns = ['sec.gov', 'investor.', 'ir.', '.gov', 'federalreserve.gov']
-        if any(p in url_lower for p in tier1_patterns):
-            return SourceTier.TIER_1_AUTHORITATIVE
-        
-        # Tier 2: Verified reputable
-        tier2_patterns = ['reuters.com', 'bloomberg.com', 'wsj.com', 'ft.com', 
-                         'nytimes.com', 'nature.com', 'arxiv.org']
-        if any(p in url_lower for p in tier2_patterns):
-            return SourceTier.TIER_2_VERIFIED
-        
-        # Tier 3: Secondary
-        tier3_patterns = ['wikipedia.org', 'investopedia.com', 'seekingalpha.com']
-        if any(p in url_lower for p in tier3_patterns):
-            return SourceTier.TIER_3_SECONDARY
-        
-        # Default to unverified
-        return SourceTier.TIER_4_UNVERIFIED
-    
-    def _extract_domain(self, url: str) -> str:
-        """Extract domain from URL"""
-        from urllib.parse import urlparse
-        return urlparse(url).netloc
-    
-    def _calculate_freshness(self, content_date: Optional[datetime]) -> ContentFreshness:
-        """Calculate content freshness"""
-        if not content_date:
-            return ContentFreshness.RECENT
-        
-        age = datetime.now() - content_date
-        
-        if age.total_seconds() < 3600:  # < 1 hour
-            return ContentFreshness.REALTIME
-        elif age.days < 1:
-            return ContentFreshness.FRESH
-        elif age.days < 7:
-            return ContentFreshness.RECENT
-        elif age.days < 30:
-            return ContentFreshness.DATED
-        elif age.days < 365:
-            return ContentFreshness.STALE
-        else:
-            return ContentFreshness.ARCHIVED
-    
-    def _create_chunks(
+    def __init__(
         self,
-        text: str,
-        tables: List[Table],
-        hyperlinks: List[Hyperlink],
-        source_url: str,
-        source_tier: SourceTier
-    ) -> List[Chunk]:
-        """Create chunks from web content"""
-        chunks = []
-        
-        # Split by paragraphs
-        paragraphs = text.split('\n\n')
-        
-        current_chunk_text = ""
-        current_links = []
-        
-        for para in paragraphs:
-            para = para.strip()
-            if not para:
-                continue
-            
-            # Check if adding this paragraph exceeds chunk size
-            if len(current_chunk_text) + len(para) > self.chunk_size * 4:
-                if current_chunk_text:
-                    chunk = Chunk(
-                        text=current_chunk_text.strip(),
-                        hyperlinks=self._find_links_in_text(current_chunk_text, hyperlinks),
-                        provenance=Provenance(
-                            source_url=source_url,
-                            source_tier=source_tier,
-                            crawl_date=datetime.now()
-                        )
-                    )
-                    chunk.token_count = len(current_chunk_text) // 4
-                    chunks.append(chunk)
-                current_chunk_text = para
-            else:
-                current_chunk_text += "\n\n" + para if current_chunk_text else para
-        
-        # Last chunk
-        if current_chunk_text:
-            chunk = Chunk(
-                text=current_chunk_text.strip(),
-                hyperlinks=self._find_links_in_text(current_chunk_text, hyperlinks),
-                provenance=Provenance(
-                    source_url=source_url,
-                    source_tier=source_tier,
-                    crawl_date=datetime.now()
-                )
-            )
-            chunk.token_count = len(current_chunk_text) // 4
-            chunks.append(chunk)
-        
-        # Distribute tables across chunks
-        for table in tables:
-            if chunks:
-                chunks[0].tables.append(table)
-        
-        return chunks
+        url: Optional[str] = None,
+        key: Optional[str] = None,
+        table: str = "extraction_results"
+    ):
+        self.url = url or os.getenv("SUPABASE_URL")
+        self.key = key or os.getenv("SUPABASE_KEY")
+        self.table = table
+        self._client = None
     
-    def _find_links_in_text(self, text: str, all_links: List[Hyperlink]) -> List[Hyperlink]:
-        """Find which hyperlinks appear in this text"""
-        return [
-            link for link in all_links
-            if link.anchor_text and link.anchor_text in text
+    @property
+    def client(self):
+        if self._client is None:
+            from supabase import create_client
+            if not self.url or not self.key:
+                raise ValueError("Set SUPABASE_URL and SUPABASE_KEY env vars")
+            self._client = create_client(self.url, self.key)
+        return self._client
+    
+    def save(self, document: Document) -> Dict:
+        """Save extraction result to Supabase."""
+        chunks_data = [
+            {
+                "id": c.id,
+                "text": c.text[:5000],  # Limit text size
+                "token_count": c.token_count,
+                "section": c.section_hierarchy[0] if c.section_hierarchy else None,
+                "tables_count": len(c.tables),
+                "formulas_count": len(c.formulas),
+            }
+            for c in document.chunks
         ]
-
-
-# =============================================================================
-# CSV PARSER
-# =============================================================================
-
-class CSVParser(BaseParser):
-    """Parser for CSV/Excel files"""
+        
+        total_tables = sum(len(c.tables) for c in document.chunks)
+        total_formulas = sum(len(c.formulas) for c in document.chunks)
+        
+        data = {
+            "document_id": document.id,
+            "title": document.title,
+            "source_url": document.source_url,
+            "document_type": document.document_type.value if document.document_type else "unknown",
+            "status": document.processing_status,
+            "raw_content": document.raw_content[:50000] if document.raw_content else "",  # Limit size
+            "content_length": len(document.raw_content) if document.raw_content else 0,
+            "chunks_count": len(document.chunks),
+            "chunks": chunks_data,
+            "tables_count": total_tables,
+            "formulas_count": total_formulas,
+            "metadata": {
+                "provenance": {
+                    "source_url": document.provenance.source_url if document.provenance else None,
+                    "content_hash": document.provenance.content_hash if document.provenance else None,
+                } if document.provenance else None
+            }
+        }
+        
+        result = self.client.table(self.table).insert(data).execute()
+        
+        if result.data:
+            print(f"☁️  Saved to Supabase: {result.data[0].get('id')}")
+            return result.data[0]
+        return {}
     
-    def can_parse(self, source: Any) -> bool:
-        if isinstance(source, str):
-            return source.lower().endswith(('.csv', '.xlsx', '.xls'))
-        return False
+    def list_all(self, limit: int = 50) -> List[Dict]:
+        """List recent extraction results."""
+        result = self.client.table(self.table)\
+            .select("id, title, source_url, document_type, status, chunks_count, content_length, extracted_at")\
+            .order("extracted_at", desc=True)\
+            .limit(limit)\
+            .execute()
+        return result.data or []
     
-    def parse(self, source: str, source_url: str = "") -> Document:
-        """Parse CSV/Excel file"""
-        try:
-            import pandas as pd
-        except ImportError:
-            logger.error("pandas not installed")
-            return Document(processing_status="failed")
-        
-        doc = Document(
-            source_url=source_url or source,
-            document_type=DocumentType.CSV,
-        )
-        
-        # Read file
-        if source.lower().endswith('.csv'):
-            df = pd.read_csv(source)
-        else:
-            df = pd.read_excel(source)
-        
-        doc.title = Path(source).stem
-        
-        # Create table
-        table = Table(
-            headers=df.columns.tolist(),
-            rows=df.values.tolist(),
-            caption=doc.title
-        )
-        
-        # Create single chunk with table
-        chunk = Chunk(
-            text=f"Data table with {len(df)} rows and {len(df.columns)} columns.",
-            tables=[table],
-            provenance=Provenance(
-                source_url=source_url,
-                crawl_date=datetime.now()
-            )
-        )
-        
-        doc.chunks = [chunk]
-        doc.raw_content = df.to_string()
-        doc.processing_status = "completed"
-        
-        return doc
+    def get(self, result_id: str) -> Optional[Dict]:
+        """Get a specific result by ID."""
+        result = self.client.table(self.table)\
+            .select("*")\
+            .eq("id", result_id)\
+            .single()\
+            .execute()
+        return result.data
+    
+    def search(self, query: str, limit: int = 10) -> List[Dict]:
+        """Search results by title or content."""
+        result = self.client.table(self.table)\
+            .select("id, title, source_url, document_type, chunks_count")\
+            .ilike("title", f"%{query}%")\
+            .limit(limit)\
+            .execute()
+        return result.data or []
+    
+    def delete(self, result_id: str) -> bool:
+        """Delete a result."""
+        self.client.table(self.table).delete().eq("id", result_id).execute()
+        return True
 
+SUPPORTED_EXTENSIONS = {
+    '.pdf', '.docx', '.doc', '.pptx', '.ppt', '.xlsx', '.xls', '.csv',
+    '.html', '.htm', '.xml', '.epub', '.jpg', '.jpeg', '.png',
+    '.gif', '.bmp', '.tiff', '.webp', '.txt', '.rtf', '.md'
+}
 
-# =============================================================================
-# MULTI-MODAL PARSER (Main Interface)
-# =============================================================================
 
 class MultiModalParser:
     """
-    Main parser interface that routes to appropriate parser.
-    Implements QuantMind's P(D) = {T, F, M, S} extraction.
+    LlamaParse-based multi-modal document parser with Supabase storage.
+    
+    Usage:
+        parser = MultiModalParser()
+        doc = parser.parse("report.pdf")                    # Parse only
+        doc = parser.parse("report.pdf", save=True)         # Parse and save to Supabase
+        doc = parser.parse_url("https://...", save=True)    # Parse URL and save
     """
     
-    def __init__(self):
-        self.parsers = [
-            PDFParser(),
-            WebPageParser(),
-            CSVParser(),
-        ]
-    
-    def parse(self, source: Any, source_url: str = "") -> Document:
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        result_type: str = "markdown",
+        use_multimodal: bool = True,
+        multimodal_model: str = "anthropic-sonnet-3.5",
+        chunk_size: int = 500,
+        language: str = "en",
+        supabase_url: Optional[str] = None,
+        supabase_key: Optional[str] = None,
+    ):
         """
-        Parse any supported source into a Document.
+        Args:
+            api_key: LlamaCloud API key (or set LLAMA_CLOUD_API_KEY env var)
+            result_type: Output format - "markdown", "text", or "json"
+            use_multimodal: Enable vision models for complex documents
+            multimodal_model: Vision model name (e.g., "anthropic-sonnet-3.5", "openai-gpt4o")
+            chunk_size: Target chunk size in tokens
+            language: Document language code
+            supabase_url: Supabase project URL (or set SUPABASE_URL env var)
+            supabase_key: Supabase API key (or set SUPABASE_KEY env var)
+        """
+        self.api_key = api_key or os.getenv("LLAMA_CLOUD_API_KEY")
+        self.result_type = result_type
+        self.use_multimodal = use_multimodal
+        self.multimodal_model = multimodal_model
+        self.chunk_size = chunk_size
+        self.language = language
+        self._parser = None
+        
+        # Initialize Supabase store
+        self._store = None
+        self._supabase_url = supabase_url
+        self._supabase_key = supabase_key
+    
+    @property
+    def store(self) -> SupabaseStore:
+        """Lazy initialization of Supabase store."""
+        if self._store is None:
+            self._store = SupabaseStore(
+                url=self._supabase_url,
+                key=self._supabase_key
+            )
+        return self._store
+    
+    def _get_parser(self):
+        """Lazy initialization of LlamaParse"""
+        if self._parser is None:
+            try:
+                from llama_parse import LlamaParse
+            except ImportError:
+                raise ImportError("Install llama-parse: pip install llama-parse")
+            
+            if not self.api_key:
+                raise ValueError("Set LLAMA_CLOUD_API_KEY env var or pass api_key")
+            
+            kwargs = {
+                "api_key": self.api_key,
+                "result_type": self.result_type,
+                "language": self.language,
+            }
+            if self.use_multimodal:
+                kwargs["use_vendor_multimodal_model"] = True
+                kwargs["vendor_multimodal_model_name"] = self.multimodal_model
+            
+            self._parser = LlamaParse(**kwargs)
+        return self._parser
+    
+    def parse(self, source: str, source_url: str = "", save: bool = False) -> Document:
+        """
+        Parse a file path into Document.
         
         Args:
-            source: File path or URL or HTML content
-            source_url: Original URL if source is content
+            source: File path to parse
+            source_url: Optional URL for provenance
+            save: If True, saves result to Supabase
             
         Returns:
-            Document with extracted content
+            Parsed Document object
         """
-        # Find appropriate parser
-        for parser in self.parsers:
-            if parser.can_parse(source):
-                logger.info(f"Using {parser.__class__.__name__} for {source[:50]}...")
-                return parser.parse(source, source_url)
-        
-        # Default handling
-        logger.warning(f"No parser found for source type, creating empty document")
-        return Document(
-            source_url=source_url or str(source),
-            processing_status="unsupported"
-        )
+        try:
+            parser = self._get_parser()
+            documents = parser.load_data(source)
+            
+            if not documents:
+                return Document(source_url=source_url or source, processing_status="empty")
+            
+            text = "\n\n".join(doc.text for doc in documents)
+            doc = Document(
+                source_url=source_url or source,
+                document_type=self._detect_type(source),
+                raw_content=text,
+                title=Path(source).stem,
+            )
+            
+            doc.chunks = self._create_chunks(text, source_url or source)
+            
+            # Extract tables and formulas from markdown
+            tables = self._extract_tables(text)
+            formulas = self._extract_formulas(text)
+            if doc.chunks:
+                doc.chunks[0].tables.extend(tables)
+                doc.chunks[0].formulas.extend(formulas)
+            
+            doc.provenance = Provenance(
+                source_url=source_url or source,
+                crawl_date=datetime.now(),
+                content_hash=hashlib.sha256(text.encode()).hexdigest()[:16]
+            )
+            doc.processing_status = "completed"
+            
+            # Save to Supabase if requested
+            if save:
+                try:
+                    self.store.save(doc)
+                except Exception as e:
+                    logger.warning(f"Failed to save to Supabase: {e}")
+            
+            return doc
+            
+        except Exception as e:
+            logger.error(f"Parse failed: {e}")
+            return Document(source_url=source_url or source, processing_status="failed", raw_content=str(e))
     
-    def parse_url(self, url: str) -> Document:
-        """Fetch and parse a URL"""
+    def parse_url(self, url: str, save: bool = False) -> Document:
+        """Fetch and parse a URL."""
         try:
             import requests
+            import tempfile
+            
             response = requests.get(url, timeout=30)
             response.raise_for_status()
             
-            # Check content type
-            content_type = response.headers.get('content-type', '')
+            # Determine file extension
+            ext = '.html'
+            for e in ['.pdf', '.docx', '.pptx', '.xlsx']:
+                if url.lower().endswith(e) or e[1:] in response.headers.get('content-type', ''):
+                    ext = e
+                    break
             
-            if 'application/pdf' in content_type:
-                # Save PDF temporarily and parse
-                import tempfile
-                with tempfile.NamedTemporaryFile(suffix='.pdf', delete=False) as f:
-                    f.write(response.content)
-                    return self.parsers[0].parse(f.name, url)
-            else:
-                # Parse as HTML
-                return self.parsers[1].parse(response.text, url)
+            with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as f:
+                f.write(response.content if ext != '.html' else response.text.encode())
+                return self.parse(f.name, url, save=save)
                 
         except Exception as e:
-            logger.error(f"Failed to fetch URL {url}: {e}")
-            return Document(
-                source_url=url,
-                processing_status="failed"
-            )
+            logger.error(f"URL fetch failed: {e}")
+            return Document(source_url=url, processing_status="failed")
+    
+    def _detect_type(self, source: str) -> DocumentType:
+        """Detect document type from filename."""
+        s = source.lower()
+        if '10-k' in s or '10k' in s: return DocumentType.SEC_10K
+        if '10-q' in s or '10q' in s: return DocumentType.SEC_10Q
+        if '8-k' in s or '8k' in s: return DocumentType.SEC_8K
+        if 'earnings' in s: return DocumentType.EARNINGS_CALL
+        
+        ext = Path(source.split('?')[0]).suffix.lower()
+        if ext in {'.xlsx', '.xls', '.csv'}: return DocumentType.CSV
+        if ext in {'.html', '.htm'}: return DocumentType.WEB_PAGE
+        return DocumentType.PDF
+    
+    def _create_chunks(self, text: str, source_url: str) -> List[Chunk]:
+        """Create chunks from parsed content."""
+        chunks = []
+        sections = re.split(r'\n(?=#{1,6}\s)', text)
+        
+        for section in sections:
+            section = section.strip()
+            if not section:
+                continue
+            
+            header = None
+            match = re.match(r'^#{1,6}\s+(.+?)$', section, re.MULTILINE)
+            if match:
+                header = match.group(1).strip()
+            
+            # Split large sections
+            if len(section) > self.chunk_size * 4:
+                current = ""
+                for para in section.split('\n\n'):
+                    if len(current) + len(para) > self.chunk_size * 4:
+                        if current:
+                            chunks.append(self._make_chunk(current, header, source_url))
+                        current = para
+                    else:
+                        current = f"{current}\n\n{para}" if current else para
+                if current:
+                    chunks.append(self._make_chunk(current, header, source_url))
+            else:
+                chunks.append(self._make_chunk(section, header, source_url))
+        
+        return chunks
+    
+    def _make_chunk(self, text: str, header: Optional[str], source_url: str) -> Chunk:
+        """Create a single chunk."""
+        chunk = Chunk(
+            text=text.strip(),
+            section_hierarchy=[header] if header else [],
+            provenance=Provenance(source_url=source_url, section=header, crawl_date=datetime.now())
+        )
+        chunk.token_count = len(text) // 4
+        return chunk
+    
+    def _extract_tables(self, text: str) -> List[Table]:
+        """Extract markdown tables."""
+        tables = []
+        pattern = r'(\|.+\|[\r\n]+\|[-:| ]+\|[\r\n]+(?:\|.+\|[\r\n]*)+)'
+        
+        for i, match in enumerate(re.finditer(pattern, text)):
+            raw = match.group(1)
+            rows = [r.strip() for r in raw.strip().split('\n') if r.strip()]
+            if len(rows) < 2:
+                continue
+            
+            headers = [c.strip() for c in rows[0].split('|') if c.strip()]
+            data = [[c.strip() for c in r.split('|') if c.strip()] for r in rows[2:]]
+            
+            tables.append(Table(headers=headers, rows=data, caption=f"Table {i+1}"))
+        
+        return tables
+    
+    def _extract_formulas(self, text: str) -> List[Formula]:
+        """Extract LaTeX formulas."""
+        formulas = []
+        
+        # Block formulas: $$...$$
+        for m in re.finditer(r'\$\$([^$]+)\$\$', text):
+            formulas.append(Formula(latex=m.group(1).strip(), description="block"))
+        
+        # Inline formulas: $...$ (skip prices like $100)
+        for m in re.finditer(r'(?<!\$)\$([^$\n]+)\$(?!\$)', text):
+            latex = m.group(1).strip()
+            if not re.match(r'^[\d,]+\.?\d*$', latex):
+                formulas.append(Formula(latex=latex, description="inline"))
+        
+        return formulas

@@ -6,7 +6,8 @@ uvicorn>=0.24.0
 pydantic>=2.5.0
 
 # Document Parsing
-PyMuPDF>=1.23.0          # PDF parsing (fitz)
+llama-parse>=0.5.0       # LlamaParse - multi-modal document parsing (recommended)
+PyMuPDF>=1.23.0          # PDF parsing fallback (fitz)
 beautifulsoup4>=4.12.0   # HTML parsing
 trafilatura>=1.6.0       # Web content extraction
 pandas>=2.0.0            # CSV/Excel handling
@@ -15,6 +16,7 @@ openpyxl>=3.1.0          # Excel support
 # Embeddings & Vector Store
 sentence-transformers>=2.2.0
 chromadb>=0.4.0
+supabase>=2.0.0           # Supabase for cloud storage
 
 # LLM APIs (optional - install based on provider)
 openai>=1.3.0            # OpenAI API
